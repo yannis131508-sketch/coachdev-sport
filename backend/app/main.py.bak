@@ -1,0 +1,554 @@
+
+import uuid
+import hashlib
+from datetime import datetime, timezone
+from statistics import mean
+from typing import Optional
+
+import gpxpy
+from lxml import etree
+from fitparse import FitFile
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from app.db import engine, SessionLocal, Base
+from app.models import Activity
+
+
+app = FastAPI(title="CoachDev Sport API", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def startup():
+    Base.metadata.create_all(bind=engine)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+def _naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        # on suppose déjà UTC
+        return dt
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def parse_gpx_bytes(raw: bytes):
+    gpx = gpxpy.parse(raw.decode("utf-8", errors="ignore"))
+    points = []
+    for trk in gpx.tracks:
+        for seg in trk.segments:
+            points.extend(seg.points)
+
+    times = [p.time for p in points if p.time]
+    start = min(times) if times else None
+    end = max(times) if times else None
+
+    duration_s = int((end - start).total_seconds()) if start and end else None
+    distance_m = float(gpx.length_2d()) if hasattr(gpx, "length_2d") else None
+
+    return _naive_utc(start), duration_s, distance_m, None, None, None, None
+
+
+def parse_tcx_bytes(raw: bytes):
+    root = etree.fromstring(raw)
+
+    ns = {"tcx": root.nsmap.get(None)} if None in root.nsmap else {}
+
+    def xp(path: str):
+        return root.xpath(path, namespaces=ns) if ns else root.xpath(path)
+
+    times = xp("//tcx:Time/text()") if ns else xp("//Time/text()")
+    start = None
+    end = None
+    if times:
+        try:
+            start = datetime.fromisoformat(times[0].replace("Z", "+00:00"))
+            end = datetime.fromisoformat(times[-1].replace("Z", "+00:00"))
+        except Exception:
+            start = None
+            end = None
+
+    duration_s = int((end - start).total_seconds()) if start and end else None
+
+    dists = xp("//tcx:DistanceMeters/text()") if ns else xp("//DistanceMeters/text()")
+    distance_m = float(dists[-1]) if dists else None
+
+    hr_vals = xp("//tcx:HeartRateBpm/tcx:Value/text()") if ns else xp("//HeartRateBpm/Value/text()")
+    hr = [int(x) for x in hr_vals if str(x).isdigit()]
+    avg_hr = int(mean(hr)) if hr else None
+    max_hr = int(max(hr)) if hr else None
+
+    return _naive_utc(start), duration_s, distance_m, avg_hr, max_hr, None, None
+
+
+def parse_fit_bytes(raw: bytes):
+    fit = FitFile(raw)
+
+    start = None
+    last = None
+    hr = []
+    pwr = []
+    cad = []
+    dist_m = None
+
+    # 1) Distance la plus fiable: session.total_distance
+    for msg in fit.get_messages("session"):
+        d = {f.name: f.value for f in msg}
+        td = d.get("total_distance")
+        if td is not None:
+            try:
+                dist_m = float(td)
+                break
+            except Exception:
+                pass
+
+    # 2) Records: timestamps + HR + power + cadence + fallback distance
+    for msg in fit.get_messages("record"):
+        d = {f.name: f.value for f in msg}
+
+        t = d.get("timestamp")
+        if isinstance(t, datetime):
+            if start is None:
+                start = t
+            last = t
+
+        v = d.get("heart_rate")
+        if v is not None:
+            try:
+                hr.append(int(v))
+            except Exception:
+                pass
+
+        v = d.get("power")
+        if v is not None:
+            try:
+                pwr.append(int(v))
+            except Exception:
+                pass
+
+        v = d.get("cadence")
+        if v is not None:
+            try:
+                cad.append(int(v))
+            except Exception:
+                pass
+
+        # fallback si total_distance absent
+        if dist_m is None and d.get("distance") is not None:
+            try:
+                dist_m = float(d["distance"])
+            except Exception:
+                pass
+
+    duration_s = int((last - start).total_seconds()) if start and last else None
+    avg_hr = int(mean(hr)) if hr else None
+    max_hr = int(max(hr)) if hr else None
+    avg_power = int(mean(pwr)) if pwr else None
+    avg_cadence = int(mean(cad)) if cad else None
+
+    return _naive_utc(start), duration_s, dist_m, avg_hr, max_hr, avg_power, avg_cadence
+
+
+@app.get("/activities")
+def list_activities(db: Session = Depends(get_db)):
+    rows = db.query(Activity).order_by(Activity.imported_at_utc.desc()).all()
+    out = []
+    for a in rows:
+        out.append(
+            {
+                "id": a.id,
+                "source_type": a.source_type,
+                "source_file_name": a.source_file_name,
+                "imported_at_utc": a.imported_at_utc.replace(tzinfo=timezone.utc).isoformat(),
+                "start_time_utc": a.start_time_utc.replace(tzinfo=timezone.utc).isoformat() if a.start_time_utc else None,
+                "duration_s": a.duration_s,
+                "distance_m": a.distance_m,
+                "avg_hr": a.avg_hr,
+                "max_hr": a.max_hr,
+                "avg_power": a.avg_power,
+                "avg_cadence": a.avg_cadence,
+            }
+        )
+    return out
+
+
+@app.post("/import")
+async def import_activity(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    filename = file.filename or "activity"
+    ext = filename.lower().split(".")[-1] if "." in filename else ""
+
+    if ext not in ("fit", "gpx", "tcx"):
+        raise HTTPException(status_code=400, detail="Only FIT/GPX/TCX supported")
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    file_hash = hashlib.sha256(raw).hexdigest()
+
+    # Anti-doublon explicite (robuste sur SQLite)
+    existing = db.query(Activity).filter(Activity.source_file_hash == file_hash).first()
+    if existing:
+        return {"status": "duplicate"}
+
+    # Parse minimal
+    try:
+        if ext == "gpx":
+            start_time_utc, duration_s, distance_m, avg_hr, max_hr, avg_power, avg_cadence = parse_gpx_bytes(raw)
+        elif ext == "tcx":
+            start_time_utc, duration_s, distance_m, avg_hr, max_hr, avg_power, avg_cadence = parse_tcx_bytes(raw)
+        else:  # fit
+            start_time_utc, duration_s, distance_m, avg_hr, max_hr, avg_power, avg_cadence = parse_fit_bytes(raw)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Parse error: {e}")
+
+    a = Activity(
+        id=str(uuid.uuid4()),
+        source_type=ext,
+        source_file_name=filename,
+        source_file_hash=file_hash,
+        imported_at_utc=datetime.now(timezone.utc).replace(tzinfo=None),
+        start_time_utc=start_time_utc,
+        duration_s=duration_s,
+        distance_m=distance_m,
+        avg_hr=avg_hr,
+        max_hr=max_hr,
+        avg_power=avg_power,
+        avg_cadence=avg_cadence,
+    )
+
+    db.add(a)
+    db.commit()
+
+    return {"status": "ok", "activity_id": a.id}
+
+from datetime import timedelta
+
+def _work_kj(duration_s: Optional[int], avg_power: Optional[int]) -> Optional[float]:
+    if duration_s is None or avg_power is None:
+        return None
+    return (avg_power * duration_s) / 1000.0  # watts * secondes => joules ; /1000 => kJ
+
+def _sum_work_kj(rows) -> float:
+    total = 0.0
+    for a in rows:
+        w = _work_kj(a.duration_s, a.avg_power)
+        if w is not None:
+            total += w
+    return total
+
+@app.get("/analytics/overview")
+def analytics_overview(db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # Fenêtres de charge
+    d7 = now - timedelta(days=7)
+    d28 = now - timedelta(days=28)
+
+    last = db.query(Activity).order_by(Activity.imported_at_utc.desc()).first()
+    last_work = _work_kj(last.duration_s, last.avg_power) if last else None
+
+    w7_rows = db.query(Activity).filter(Activity.imported_at_utc >= d7).all()
+    w28_rows = db.query(Activity).filter(Activity.imported_at_utc >= d28).all()
+
+    w7 = _sum_work_kj(w7_rows)
+    w28 = _sum_work_kj(w28_rows)
+
+    # Moyenne hebdo sur 28j (si pas assez de data, éviter division par 0)
+    w28_weekly = (w28 / 4.0) if w28 > 0 else 0.0
+    fatigue_ratio = (w7 / w28_weekly) if w28_weekly > 0 else None
+
+    # Message MVP
+    if fatigue_ratio is None:
+        status = "insufficient_data"
+        message = "Pas assez d’historique pour estimer fatigue/progression (importe encore quelques séances)."
+    elif fatigue_ratio >= 1.6:
+        status = "fatigue_risk"
+        message = "Attention fatigue : charge 7j très au-dessus de ta moyenne 28j. Privilégie une séance facile / repos."
+    elif fatigue_ratio >= 1.2:
+        status = "build"
+        message = "Tu construis : charge 7j au-dessus de la moyenne 28j. Continue, mais surveille la récup."
+    elif fatigue_ratio >= 0.8:
+        status = "stable"
+        message = "Charge stable : tu es dans ta zone habituelle. Bon pour consolider."
+    else:
+        status = "low_load"
+        message = "Charge en baisse : bon pour récupérer, mais attention si tu vises une progression continue."
+
+    return {
+        "last_activity": {
+            "id": last.id if last else None,
+            "imported_at_utc": last.imported_at_utc.replace(tzinfo=timezone.utc).isoformat() if last else None,
+            "duration_s": last.duration_s if last else None,
+            "avg_power": last.avg_power if last else None,
+            "avg_hr": last.avg_hr if last else None,
+            "avg_cadence": last.avg_cadence if last else None,
+            "work_kj": round(last_work, 1) if last_work is not None else None,
+        },
+        "load": {
+            "work_kj_7d": round(w7, 1),
+            "work_kj_28d": round(w28, 1),
+            "fatigue_ratio_7d_vs_28d_weekly": round(fatigue_ratio, 2) if fatigue_ratio is not None else None,
+        },
+        "status": status,
+        "message": message,
+    }
+
+from datetime import timedelta
+
+def _pct(a: float, b: float) -> Optional[float]:
+    if b == 0:
+        return None
+    return (a - b) / b * 100.0
+
+def _avg_int(values):
+    vals = [v for v in values if v is not None]
+    return int(round(sum(vals) / len(vals))) if vals else None
+
+def _avg_float(values):
+    vals = [v for v in values if v is not None]
+    return float(sum(vals) / len(vals)) if vals else None
+
+@app.get("/analytics/story")
+def analytics_story(db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    d30 = now - timedelta(days=30)
+
+    last = db.query(Activity).order_by(Activity.imported_at_utc.desc()).first()
+    if not last:
+        return {
+            "headline": "Importe ta première activité",
+            "lede": "Ajoute un fichier FIT/GPX/TCX pour générer une analyse automatique.",
+            "bullets": [],
+            "coach_note": "",
+        }
+
+    rows30 = db.query(Activity).filter(Activity.imported_at_utc >= d30).all()
+
+    # Baseline globale 30j
+    base_power = _avg_int([a.avg_power for a in rows30])
+    base_hr = _avg_int([a.avg_hr for a in rows30])
+    base_cad = _avg_int([a.avg_cadence for a in rows30])
+
+    last_work = _work_kj(last.duration_s, last.avg_power)
+    base_work = _avg_float([_work_kj(a.duration_s, a.avg_power) for a in rows30])
+
+    # Comparaison globale
+    dp = _pct(float(last.avg_power), float(base_power)) if (last.avg_power is not None and base_power is not None) else None
+    dhr = _pct(float(last.avg_hr), float(base_hr)) if (last.avg_hr is not None and base_hr is not None) else None
+
+    # --- Sorties similaires (C) : A puis B ---
+    similar = []
+
+    # A) Durée ±15 min
+    if last.duration_s is not None:
+        lo = last.duration_s - 15 * 60
+        hi = last.duration_s + 15 * 60
+        similar = [
+            a for a in rows30
+            if a.id != last.id and a.duration_s is not None and lo <= a.duration_s <= hi
+        ]
+
+    # B) Sinon distance ±20%
+    if len(similar) < 3 and last.distance_m is not None:
+        lo = last.distance_m * 0.8
+        hi = last.distance_m * 1.2
+        similar = [
+            a for a in rows30
+            if a.id != last.id and a.distance_m is not None and lo <= a.distance_m <= hi
+        ]
+
+    sim_power = _avg_int([a.avg_power for a in similar])
+    sim_hr = _avg_int([a.avg_hr for a in similar])
+    sim_cad = _avg_int([a.avg_cadence for a in similar])
+    sim_n = len(similar)
+
+    dp_sim = _pct(float(last.avg_power), float(sim_power)) if (last.avg_power is not None and sim_power is not None) else None
+    dhr_sim = _pct(float(last.avg_hr), float(sim_hr)) if (last.avg_hr is not None and sim_hr is not None) else None
+
+    # Headline
+    if last.avg_power is not None:
+        ref = sim_power if sim_n >= 3 and sim_power is not None else base_power
+        if ref is not None:
+            dref = _pct(float(last.avg_power), float(ref))
+            if dref is not None and dref >= 10:
+                headline = f"Sortie intense avec puissance moyenne de {last.avg_power} W"
+            elif dref is not None and dref <= -8:
+                headline = "Sortie plus facile que d’habitude"
+            else:
+                headline = "Sortie solide et régulière"
+        else:
+            headline = "Sortie solide et régulière"
+    else:
+        # Fallback "Strava-like" sans puissance
+        if last.distance_m is not None and last.distance_m >= 40000:
+            headline = "Longue sortie d’endurance"
+        elif last.duration_s is not None and last.duration_s >= 90 * 60:
+            headline = "Longue sortie régulière"
+        elif last.avg_hr is not None and base_hr is not None and dhr is not None and dhr >= 8:
+            headline = "Sortie soutenue"
+        else:
+            headline = "Sortie régulière"
+
+    # Lede (priorité similaires si on en a assez)
+    if sim_n >= 3 and last.avg_power is not None and sim_power is not None and dp_sim is not None:
+        lede = f"Puissance moyenne de {last.avg_power} W, vs {sim_power} W sur tes sorties similaires (30 jours, {dp_sim:+.0f}%)."
+    elif last.avg_power is not None and base_power is not None and dp is not None:
+        lede = f"Puissance moyenne de {last.avg_power} W, vs ton habituel {base_power} W sur 30 jours ({dp:+.0f}%)."
+    elif sim_n >= 3 and last.avg_hr is not None and sim_hr is not None and dhr_sim is not None:
+        lede = f"FC moyenne de {last.avg_hr} bpm, vs {sim_hr} bpm sur tes sorties similaires (30 jours, {dhr_sim:+.0f}%)."
+    elif last.avg_hr is not None and base_hr is not None and dhr is not None:
+        lede = f"Fréquence cardiaque moyenne de {last.avg_hr} bpm, vs ton habituel {base_hr} bpm sur 30 jours ({dhr:+.0f}%)."
+    else:
+        lede = "Résumé basé sur ta dernière activité importée."
+
+    # Bullets
+    bullets = []
+    if last.distance_m is not None:
+        bullets.append(f"{(last.distance_m/1000):.2f} km parcourus")
+    if last.duration_s is not None:
+        bullets.append(f"{round(last.duration_s/60)} min de durée")
+    if last_work is not None:
+        bullets.append(f"{last_work:.0f} kJ de travail estimé")
+    if last.avg_hr is not None:
+        bullets.append(f"FC moy {last.avg_hr} bpm (max {last.max_hr or '—'})")
+    if last.avg_cadence is not None:
+        bullets.append(f"Cadence moy {last.avg_cadence} rpm")
+    if last.avg_power is not None:
+        bullets.append(f"Puissance moy {last.avg_power} W")
+
+    # Conseil simple basé sur la charge (sans appeler l'endpoint)
+    if base_work is not None and last_work is not None:
+        if last_work > base_work * 1.25:
+            coach_note = "Conseil : séance facile ou repos demain si jambes lourdes."
+        elif last_work < base_work * 0.8:
+            coach_note = "Conseil : tu peux augmenter légèrement la charge au prochain entraînement."
+        else:
+            coach_note = "Conseil : continue régulier, tu construis une bonne base."
+    else:
+        coach_note = "Conseil : continue régulier, tu construis une bonne base."
+
+    return {
+        "headline": headline,
+        "lede": lede,
+        "bullets": bullets[:5],
+        "coach_note": coach_note,
+        "debug": {
+            "base_power_30d": base_power,
+            "base_hr_30d": base_hr,
+            "base_cad_30d": base_cad,
+            "base_work_kj_30d": round(base_work, 1) if base_work is not None else None,
+            "similar_n": sim_n,
+            "similar_power": sim_power,
+            "similar_hr": sim_hr,
+            "similar_cad": sim_cad,
+        },
+    }
+        "headline": headline,
+        "lede": lede,
+        "bullets": bullets[:5],
+        "coach_note": coach_note,
+        "debug": {
+            "base_power_30d": base_power,
+            "base_hr_30d": base_hr,
+            "base_cad_30d": base_cad,
+            "base_work_kj_30d": round(base_work, 1) if base_work is not None else None,
+            "similar_n": sim_n,
+            "similar_power": sim_power,
+            "similar_hr": sim_hr,
+            "similar_cad": sim_cad,
+        },
+    }
+
+    # Baselines 30j (même sport “fit/gpx/tcx” pour rester simple MVP)
+    rows30 = db.query(Activity).filter(Activity.imported_at_utc >= d30).all()
+
+    base_power = _avg_int([a.avg_power for a in rows30])
+    base_hr = _avg_int([a.avg_hr for a in rows30])
+    base_cad = _avg_int([a.avg_cadence for a in rows30])
+
+    # Work kJ (si puissance dispo)
+    last_work = _work_kj(last.duration_s, last.avg_power)
+    base_work = _avg_float([_work_kj(a.duration_s, a.avg_power) for a in rows30])
+
+    # Comparaisons principales (si baseline dispo)
+    dp = _pct(float(last.avg_power), float(base_power)) if (last.avg_power is not None and base_power is not None) else None
+    dhr = _pct(float(last.avg_hr), float(base_hr)) if (last.avg_hr is not None and base_hr is not None) else None
+
+    # Classification “Strava-like” simple
+    if last.avg_power is not None and base_power is not None:
+        if dp is not None and dp >= 10:
+            headline = f"Sortie intense avec puissance moyenne de {last.avg_power} W"
+        elif dp is not None and dp <= -8:
+            headline = "Sortie plus facile que d’habitude"
+        else:
+            headline = "Sortie solide et régulière"
+    else:
+        headline = "Sortie enregistrée"
+
+    # Lede
+    if last.avg_power is not None and base_power is not None and dp is not None:
+        lede = f"Puissance moyenne de {last.avg_power} W, vs ton habituel {base_power} W sur 30 jours ({dp:+.0f}%)."
+    elif last.avg_hr is not None and base_hr is not None and dhr is not None:
+        lede = f"Fréquence cardiaque moyenne de {last.avg_hr} bpm, vs ton habituel {base_hr} bpm sur 30 jours ({dhr:+.0f}%)."
+    else:
+        lede = "Résumé basé sur ta dernière activité importée."
+
+    bullets = []
+    if last.distance_m is not None:
+        bullets.append(f"{(last.distance_m/1000):.2f} km parcourus")
+    if last.duration_s is not None:
+        bullets.append(f"{round(last.duration_s/60)} min de durée")
+    if last_work is not None:
+        bullets.append(f"{last_work:.0f} kJ de travail estimé")
+    if last.avg_hr is not None:
+        bullets.append(f"FC moy {last.avg_hr} bpm (max {last.max_hr or '—'})")
+    if last.avg_cadence is not None:
+        bullets.append(f"Cadence moy {last.avg_cadence} rpm")
+    if last.avg_power is not None:
+        bullets.append(f"Puissance moy {last.avg_power} W")
+
+    # Petit conseil court (style Strava)
+    ov = analytics_overview(db)
+    if ov["status"] == "fatigue_risk":
+        coach_note = "Conseil : séance facile ou repos demain si jambes lourdes."
+    elif ov["status"] == "build":
+        coach_note = "Conseil : tu peux enchaîner avec une endurance légère demain."
+    else:
+        coach_note = "Conseil : continue régulier, tu construis une bonne base."
+
+    return {
+        "headline": headline,
+        "lede": lede,
+        "bullets": bullets[:5],
+        "coach_note": coach_note,
+        "debug": {
+            "base_power_30d": base_power,
+            "base_hr_30d": base_hr,
+            "base_cad_30d": base_cad,
+            "base_work_kj_30d": round(base_work, 1) if base_work is not None else None,
+        },
+    }
