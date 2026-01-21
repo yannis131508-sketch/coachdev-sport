@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+backend/.venv/
+
+# Database
+*.db
+backend/coachdev.db
+
+# Node / Frontend
+node_modules/
+dist/
+
+# Vite
+*.local
